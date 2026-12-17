@@ -22,12 +22,20 @@ static_assert(sizeof(ofdm_config_t) == 12 * 4, "VSPA layout");
 static_assert(sizeof(ofdm_status_t) == 13 * 4, "VSPA layout");
 static_assert(sizeof(ofdm_trailer_t) == OFDM_TRAILER_WORDS * 4, "VSPA layout");
 
-/// @brief The record of a band of nbins bins, as the firmware lays it out (ofdm_rx_start()): the band at word
-/// OFDM_BAND_OFFSET, the trailer right after it, whole DMEM lines.
-static void RecordLayout(uint32_t nbins, uint32_t& recordWords, uint32_t& bandOffsetWords)
+/// @brief The record as the firmware lays it out (ofdm_rx_if.h): the whole FFT output at word OFDM_BAND_OFFSET, the
+/// trailer right after it, whole DMEM lines.
+static void RecordLayout(uint32_t& recordWords, uint32_t& bandOffsetWords)
 {
-    recordWords = (OFDM_BAND_OFFSET + nbins + OFDM_TRAILER_WORDS + dmem_line_words - 1) & ~(dmem_line_words - 1);
+    recordWords = (OFDM_BAND_OFFSET + OFDM_BAND_WORDS + OFDM_TRAILER_WORDS + dmem_line_words - 1) & ~(dmem_line_words - 1);
     bandOffsetWords = OFDM_BAND_OFFSET;
+}
+
+static uint32_t BitReverse10(uint32_t x)
+{
+    uint32_t r = 0;
+    for (int b = 0; b < 10; ++b, x >>= 1)
+        r = (r << 1) | (x & 1);
+    return r;
 }
 
 /// @brief Sign-magnitude 16 bit (VSPA assembly kernels' format) to two's complement
@@ -107,7 +115,7 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
         return ReportError(status, "OFDM receiver: stop command failed");
 
     uint32_t recordWords = 0, bandOffset = 0;
-    RecordLayout(config.activeBins, recordWords, bandOffset);
+    RecordLayout(recordWords, bandOffset);
     const size_t ringBytes = static_cast<size_t>(recordWords) * 4 * config.ringSymbols;
     if (ring.size() < ringBytes)
     {
@@ -156,6 +164,10 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
     recordBytes = recordWords * 4;
     bandOffsetWords = bandOffset;
     nbins = config.activeBins;
+    // The FFT output is in bit-reversed order; band bin j is FFT bin (N - nbins/2 + j) % N
+    bandIndex.resize(nbins);
+    for (uint32_t j = 0; j < nbins; ++j)
+        bandIndex[j] = static_cast<uint16_t>(BitReverse10((OFDM_N - nbins / 2 + j) & (OFDM_N - 1)));
     deviceStatus = vstatus;
     return OpStatus::Success;
 }
@@ -197,7 +209,7 @@ IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t
     const uint32_t slot = symLo & (slots - 1);
     const DMA_Buffer record = ring.subspan(static_cast<size_t>(slot) * recordBytes, recordBytes);
     pcie->DMA_SyncForCPU(record);
-    const ofdm_trailer_t* t = reinterpret_cast<const ofdm_trailer_t*>(record.va<uint8_t>() + (bandOffsetWords + nbins) * 4);
+    const ofdm_trailer_t* t = reinterpret_cast<const ofdm_trailer_t*>(record.va<uint8_t>() + (bandOffsetWords + OFDM_BAND_WORDS) * 4);
     if (t->magic != OFDM_TRAILER_MAGIC || t->check != ~t->sym_lo)
         return ReadResult::NotYet; // the record's DMA is still in flight
     const uint64_t posted = Join(t->sym_lo, t->sym_hi);
@@ -209,10 +221,11 @@ IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t
 
     // The trailer is DMA'd last, the band has landed: drop any of its lines the CPU fetched before (prefetch)
     pcie->DMA_SyncForCPU(record);
-    const uint32_t* band = reinterpret_cast<const uint32_t*>(record.va<uint8_t>() + bandOffsetWords * 4);
+    const uint32_t* fft = reinterpret_cast<const uint32_t*>(record.va<uint8_t>() + bandOffsetWords * 4);
+    const uint16_t* index = bandIndex.data();
     for (uint32_t j = 0; j < nbins; ++j)
     {
-        const uint32_t w = band[j]; // Im_sm16 << 16 | Re_sm16
+        const uint32_t w = fft[index[j]]; // Im_sm16 << 16 | Re_sm16
         bins[j] = complex16_t(FromSM16(w & 0xFFFF), FromSM16(w >> 16));
     }
     // Still the same symbol: the VSPA has not started overwriting the slot meanwhile

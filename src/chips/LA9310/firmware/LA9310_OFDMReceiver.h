@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "limesuiteng/IOFDMReceiver.h"
 #include "comms/DMA_Buffer.h"
@@ -48,6 +49,7 @@ class LA9310_OFDMReceiver : public IOFDMReceiver
     uint32_t recordBytes{ 0 };
     uint32_t bandOffsetWords{ 0 };
     uint32_t nbins{ 0 };
+    std::vector<uint16_t> bandIndex; ///< band bin j is FFT output word bandIndex[j] (bit-reversed order)
     const volatile ofdm_status_t* deviceStatus{ nullptr }; ///< VSPA DMEM, looked up by Start()
 };
 

@@ -4,14 +4,15 @@
 //
 // The decimated Rx samples of pipe 0 are also written into a time-domain ring indexed by stream timestamp (the timebase
 // of the host's time-domain stream, which keeps running). The host anchors a symbol timeline on it; for each symbol
-// whose FFT window has arrived, the VSPA runs FFT-1024 (unitary, 16-bit), gathers the band and DMAs one record to the
-// host ring slot sym % host_ring_slots:
+// whose FFT window has arrived, the VSPA runs FFT-1024 (unitary, 16-bit) and DMAs one record to the host ring slot
+// sym % host_ring_slots:
 //
-//   record = [band: nbins words, SM16 I/Q (sign-magnitude, NOT converted; I in the low halfword), packed fftshifted
-//             layout: word j = bin (N - nbins/2 + j) % N, before any phase compensation; unitary FFT of the stream's
-//             samples x 2^input_shift]
+//   record = [OFDM_BAND_OFFSET words, unused]
+//            [FFT output: OFDM_BAND_WORDS words, SM16 I/Q (sign-magnitude, NOT converted; I in the low halfword), in
+//             bit-reversed order: word i = bin bitrev10(i); before any phase compensation; unitary FFT of the
+//             stream's samples x 2^input_shift. The host picks the band: bin (N - nbins/2 + j) % N for band bin j]
 //            [trailer: ofdm_trailer_t, written last]
-//   at word OFDM_BAND_OFFSET of a slot of record_bytes, whole 128-byte lines (ofdm_status_t gives both).
+//   whole 128-byte lines; record_bytes and band_offset_words in ofdm_status_t.
 //
 // The host reads the trailer of slot sym % slots: sym there == wanted -> ready, < wanted -> not yet, > wanted -> lost.
 #ifndef OFDM_RX_IF_H
@@ -23,7 +24,8 @@
 #define OFDM_TRAILER_WORDS 8
 #define OFDM_TRAILER_MAGIC 0x4D44464Fu // "OFDM"
 #define OFDM_MAX_SYMBOLS_PER_GO 2 // symbols demodulated per GO event at most
-#define OFDM_BAND_OFFSET 8 // first band word in a record
+#define OFDM_BAND_OFFSET 32 // first FFT output word in a record: line aligned, the FFT writes there
+#define OFDM_BAND_WORDS OFDM_N // the whole FFT output, bit-reversed
 #define OFDM_MAX_BINS 768 // 64 PRB
 
 // Host-written (features map VSPA_MMAP_OFDM_CONFIG), read when MBOX_OPC_OFDM_START arrives
@@ -44,7 +46,7 @@ typedef struct ofdm_config_t {
 typedef struct ofdm_status_t {
     uint32_t active;
     uint32_t record_bytes; // slot stride in the host ring
-    uint32_t band_offset_words; // first band word in a slot
+    uint32_t band_offset_words; // first FFT output word in a slot
     uint32_t next_sym_lo, next_sym_hi; // next symbol to demodulate
     uint32_t next_ts_lo, next_ts_hi; // stream timestamp of its CP start
     uint32_t symbols_done;
