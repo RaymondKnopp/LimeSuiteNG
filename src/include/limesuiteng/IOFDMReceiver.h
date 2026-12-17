@@ -52,7 +52,7 @@ class IOFDMReceiver
     enum class ReadResult {
         Ready, ///< bins hold the symbol
         NotYet, ///< not demodulated yet
-        Lost, ///< the device could not demodulate it (window not received), or the ring has moved past it
+        Lost, ///< the device could not demodulate it (window not received, or before the anchor), or the ring has moved past it
     };
 
     virtual ~IOFDMReceiver() {}

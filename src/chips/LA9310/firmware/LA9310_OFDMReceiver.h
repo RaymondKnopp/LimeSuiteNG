@@ -44,6 +44,7 @@ class LA9310_OFDMReceiver : public IOFDMReceiver
     std::mutex mutex; ///< Start/Stop/Shift against each other; Read() runs without it
     DMA_Buffer ring;
     uint32_t slots{ 0 };
+    uint64_t anchorSymbol{ 0 }; ///< the timeline starts there: earlier symbols are never posted
     uint32_t recordBytes{ 0 };
     uint32_t bandOffsetWords{ 0 };
     uint32_t nbins{ 0 };

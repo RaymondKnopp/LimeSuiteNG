@@ -152,6 +152,7 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
             bandOffset);
     }
     slots = config.ringSymbols;
+    anchorSymbol = config.anchorSymbol;
     recordBytes = recordWords * 4;
     bandOffsetWords = bandOffset;
     nbins = config.activeBins;
@@ -178,6 +179,9 @@ OpStatus LA9310_OFDMReceiver::Stop()
 IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t* bins, uint64_t* timestamp)
 {
     if (!slots || !deviceStatus)
+        return ReadResult::Lost;
+    // Not on this timeline (a restart cleared the ring): waiting for it would last until the ring wrapped
+    if (symbol < anchorSymbol)
         return ReadResult::Lost;
     const uint32_t symLo = static_cast<uint32_t>(symbol);
     // The VSPA publishes the next symbol it will demodulate once the records before it are on their way: until then
