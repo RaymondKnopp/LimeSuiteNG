@@ -397,6 +397,11 @@ int main(int argc, char* argv[])
         "Print 32-bit words of DMEM at a byte address of the firmware's .map (hex), then exit",
         { 'm', "mem" },
         "");
+    args::ValueFlagList<std::string> poke(parser,
+        "addr=value",
+        "Write a 32-bit word of DMEM at a byte address of the firmware's .map (hex address, value in C notation), "
+        "before --mem; repeatable",
+        { 'p', "poke" });
 
     try
     {
@@ -426,6 +431,23 @@ int main(int argc, char* argv[])
 
     if (status != OpStatus::Success)
         return EXIT_FAILURE;
+
+    for (const std::string& arg : args::get(poke))
+    {
+        const size_t eq = arg.find('=');
+        if (eq == std::string::npos)
+        {
+            cerr << "--poke takes addr=value"sv << endl;
+            return EXIT_FAILURE;
+        }
+        const uint32_t addr = std::stoul(arg.substr(0, eq), nullptr, 16);
+        const uint32_t value = std::stoul(arg.substr(eq + 1), nullptr, 0);
+        auto* dmem = reinterpret_cast<volatile uint32_t*>(
+            reinterpret_cast<uint8_t*>(pcie->GetBar(LA9310_BAR2).vaddr) + 0x400000 + (addr & ~3u));
+        *dmem = value;
+    }
+    if (poke && !memDump)
+        return EXIT_SUCCESS;
 
     if (memDump)
     {
