@@ -37,6 +37,7 @@ class LA9310_FW_Impl;
 class GPS;
 class PPSDO;
 class LimeSDR_Micro_RFSOC;
+class LA9310_OFDMReceiver;
 
 class LIME_API LimeSDR_Micro : public LMS7002M_SDRDevice
 {
@@ -145,6 +146,7 @@ class LIME_API LimeSDR_Micro : public LMS7002M_SDRDevice
     /// @brief The LA9310 does the data conversion, so the LMS7002M test signal generators do not reach the RF ports.
     /// Returns the VSPA Tx tone generator instead, which serves the only Tx pipeline (channel 0).
     IToneGenerator* GetToneGenerator(uint8_t moduleIndex, TRXDir trx, uint8_t channel, double* clockRate = nullptr) override;
+    IOFDMReceiver* GetOFDMReceiver(uint8_t moduleIndex) override;
 
     /// @brief The LMS7002M channels, with the VSPA IQ imbalance correctors and oversamplers in place of the LMS7002M
     /// ones, which are not in the data path.
@@ -224,6 +226,7 @@ class LIME_API LimeSDR_Micro : public LMS7002M_SDRDevice
     std::shared_ptr<PPSDO> ppsdo;
     std::shared_ptr<ITrimDAC> mTrimDAC;
     std::unique_ptr<LimeSDR_Micro_RFSOC> mRFSOC; ///< created on first GetRFSOC()
+    std::unique_ptr<LA9310_OFDMReceiver> mOFDMReceiver; ///< created on first GetOFDMReceiver() with OFDM firmware
 
     bool mConfigInProgress;
     bool mVCOCSWModelsLoadAttempted{ false };

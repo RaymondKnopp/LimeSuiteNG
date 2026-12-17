@@ -38,6 +38,7 @@ class GPIO_Interface;
 class ICSR;
 class IRFSOC;
 class IToneGenerator;
+class IOFDMReceiver;
 
 enum class eMemoryDevice : uint8_t;
 enum class eGainTypes : uint8_t;
@@ -682,6 +683,12 @@ class LIME_API SDRDevice
     /// @return The tone generator, owned by the device and valid for as long as it exists,
     /// or nullptr if the channel does not have one.
     virtual IToneGenerator* GetToneGenerator(uint8_t moduleIndex, TRXDir trx, uint8_t channel, double* clockRate = nullptr);
+
+    /// @brief Gets the device's OFDM demodulator of an Rx path (CP removal + FFT in the device, see IOFDMReceiver).
+    /// @param moduleIndex The device index to use.
+    /// @return The receiver, owned by the device and valid for as long as it exists, or nullptr if the device (or its
+    /// loaded firmware) does not have one.
+    virtual IOFDMReceiver* GetOFDMReceiver(uint8_t moduleIndex);
 
     /// @brief The definition of a function to call whenever memory is being uploaded.
     typedef std::function<bool(std::size_t bsent, std::size_t btotal, const std::string&)> UploadMemoryCallback;

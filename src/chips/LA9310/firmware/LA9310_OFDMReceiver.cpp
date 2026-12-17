@@ -1,0 +1,240 @@
+#include "LA9310_OFDMReceiver.h"
+
+#include "chips/LA9310/firmware/LA9310_FW_Impl.h"
+#include "chips/LA9310/firmware/iqplayer_commands.h"
+#include "chips/LA9310/firmware/ofdm_rx_if.h"
+#include "chips/LA9310/firmware/vspa_memorymap.h"
+#include "chips/LA9310/vspa/VSPA_mailbox.h"
+#include "comms/PCIe/LA9310_PCIe.h"
+#include "limesuiteng/Logger.h"
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+namespace lime {
+
+static constexpr uint32_t vspa_cpu_id = 0;
+static constexpr uint32_t vspa_mbox_id = 0;
+static constexpr uint32_t dmem_line_words = 32; ///< the firmware DMAs whole 128 byte DMEM lines
+
+static_assert(sizeof(ofdm_config_t) == 12 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_status_t) == 13 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_trailer_t) == OFDM_TRAILER_WORDS * 4, "VSPA layout");
+
+/// @brief The record of a band of nbins bins, as the firmware lays it out (ofdm_rx_start()): the band at word
+/// OFDM_BAND_OFFSET, the trailer right after it, whole DMEM lines.
+static void RecordLayout(uint32_t nbins, uint32_t& recordWords, uint32_t& bandOffsetWords)
+{
+    recordWords = (OFDM_BAND_OFFSET + nbins + OFDM_TRAILER_WORDS + dmem_line_words - 1) & ~(dmem_line_words - 1);
+    bandOffsetWords = OFDM_BAND_OFFSET;
+}
+
+/// @brief Sign-magnitude 16 bit (VSPA assembly kernels' format) to two's complement
+static inline int16_t FromSM16(uint32_t v)
+{
+    const int32_t magnitude = v & 0x7FFF;
+    return static_cast<int16_t>((v & 0x8000) ? -magnitude : magnitude);
+}
+
+static inline uint64_t Join(uint32_t lo, uint32_t hi)
+{
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+LA9310_OFDMReceiver::LA9310_OFDMReceiver(std::shared_ptr<LA9310_FW_Impl> fw, std::shared_ptr<LA9310_PCIe> pcie)
+    : fw(fw)
+    , pcie(pcie)
+{
+}
+
+LA9310_OFDMReceiver::~LA9310_OFDMReceiver()
+{
+    Stop();
+    FreeRing();
+}
+
+bool LA9310_OFDMReceiver::IsSupported(LA9310_FW_Impl& fw)
+{
+    return fw.GetVSPAHIF(VSPA_MMAP_OFDM_CONFIG) != nullptr && fw.GetVSPAHIF(VSPA_MMAP_OFDM_STATUS) != nullptr;
+}
+
+void LA9310_OFDMReceiver::FreeRing()
+{
+    if (ring.size())
+    {
+        // a record DMA the firmware started before it stopped lasts a few microseconds
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        pcie->FreeDMABuffer(ring);
+        ring = DMA_Buffer();
+    }
+}
+
+OpStatus LA9310_OFDMReceiver::Command(uint32_t opcode, uint32_t msbData, uint32_t lsb)
+{
+    if (!fw->mailbox)
+        return OpStatus::NotConnected;
+    const uint32_t msb = (opcode << 24) | (msbData & 0xFFFFFF);
+    uint64_t response = 0;
+    OpStatus status = fw->mailbox->Message(vspa_cpu_id, vspa_mbox_id, (static_cast<uint64_t>(msb) << 32) | lsb, &response);
+    if (status != OpStatus::Success)
+        return status;
+    // VSPA lime_Result codes match OpStatus values
+    return static_cast<OpStatus>(static_cast<int32_t>(response & 0xFFFFFFFF));
+}
+
+OpStatus LA9310_OFDMReceiver::Start(const Config& config)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    volatile ofdm_config_t* vcfg = static_cast<volatile ofdm_config_t*>(fw->GetVSPAHIF(VSPA_MMAP_OFDM_CONFIG));
+    const volatile ofdm_status_t* vstatus = static_cast<const volatile ofdm_status_t*>(fw->GetVSPAHIF(VSPA_MMAP_OFDM_STATUS));
+    if (!vcfg || !vstatus)
+        return ReportError(OpStatus::NotSupported, "OFDM receiver: the loaded VSPA firmware has no OFDM path");
+    if (config.fftSize != OFDM_N)
+        return ReportError(OpStatus::NotSupported, "OFDM receiver: FFT size %u, only %u is supported", config.fftSize, OFDM_N);
+    if (config.activeBins == 0 || (config.activeBins & 1) || config.activeBins > OFDM_MAX_BINS ||
+        config.ringSymbols < 2 * OFDM_MAX_SYMBOLS_PER_GO || (config.ringSymbols & (config.ringSymbols - 1)) ||
+        config.inputShift > 4)
+        return ReportError(OpStatus::InvalidValue,
+            "OFDM receiver: %u active bins, ring of %u symbols, input shift %u",
+            config.activeBins,
+            config.ringSymbols,
+            config.inputShift);
+
+    // A restart first stops the firmware, so that it no longer writes the old ring
+    OpStatus status = Command(MBOX_OPC_OFDM_STOP, 0, 0);
+    if (status != OpStatus::Success)
+        return ReportError(status, "OFDM receiver: stop command failed");
+
+    uint32_t recordWords = 0, bandOffset = 0;
+    RecordLayout(config.activeBins, recordWords, bandOffset);
+    const size_t ringBytes = static_cast<size_t>(recordWords) * 4 * config.ringSymbols;
+    if (ring.size() < ringBytes)
+    {
+        FreeRing();
+        // Cached: the CPU reads a whole record per symbol, one uncached load per word would take longer than a symbol.
+        // Read() polls the VSPA's progress instead, and syncs a record only once it is due.
+        status = pcie->AllocDMABuffer(ringBytes, ring, DMAPool::Cached, DMADirection::FromDevice);
+        if (status != OpStatus::Success)
+        {
+            ring = DMA_Buffer();
+            return ReportError(status, "OFDM receiver: no DMA memory for a ring of %zu bytes", ringBytes);
+        }
+    }
+    // An empty slot has no trailer magic: not yet demodulated
+    memset(ring.va<void>(), 0, ring.size());
+    pcie->DMA_SyncForDevice(ring);
+
+    vcfg->nbins = config.activeBins;
+    vcfg->cp_short = config.cpShort;
+    vcfg->cp_long = config.cpLong;
+    vcfg->long_period = config.longCPPeriod;
+    vcfg->window_backoff = config.windowBackoff;
+    vcfg->host_ring_addr = static_cast<uint32_t>(ring.endpoint_pa());
+    vcfg->host_ring_slots = config.ringSymbols;
+    vcfg->anchor_ts_lo = static_cast<uint32_t>(config.anchorTimestamp);
+    vcfg->anchor_ts_hi = static_cast<uint32_t>(config.anchorTimestamp >> 32);
+    vcfg->anchor_sym_lo = static_cast<uint32_t>(config.anchorSymbol);
+    vcfg->anchor_sym_hi = static_cast<uint32_t>(config.anchorSymbol >> 32);
+    vcfg->input_shift = config.inputShift;
+
+    status = Command(MBOX_OPC_OFDM_START, 0, 0);
+    if (status != OpStatus::Success)
+        return ReportError(status, "OFDM receiver: the VSPA refused the configuration");
+    if (vstatus->record_bytes != recordWords * 4 || vstatus->band_offset_words != bandOffset)
+    {
+        Command(MBOX_OPC_OFDM_STOP, 0, 0);
+        return ReportError(OpStatus::Error,
+            "OFDM receiver: record layout mismatch, VSPA %u bytes band at word %u, host %u bytes band at word %u",
+            vstatus->record_bytes,
+            vstatus->band_offset_words,
+            recordWords * 4,
+            bandOffset);
+    }
+    slots = config.ringSymbols;
+    recordBytes = recordWords * 4;
+    bandOffsetWords = bandOffset;
+    nbins = config.activeBins;
+    deviceStatus = vstatus;
+    return OpStatus::Success;
+}
+
+OpStatus LA9310_OFDMReceiver::Shift(uint64_t fromSymbol, int32_t deltaSamples)
+{
+    if (deltaSamples < -(1 << 23) || deltaSamples >= (1 << 23))
+        return ReportError(OpStatus::OutOfRange, "OFDM receiver: shift of %i samples", deltaSamples);
+    std::lock_guard<std::mutex> lock(mutex);
+    return Command(MBOX_OPC_OFDM_SHIFT, static_cast<uint32_t>(deltaSamples), static_cast<uint32_t>(fromSymbol));
+}
+
+OpStatus LA9310_OFDMReceiver::Stop()
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!fw->GetVSPAHIF(VSPA_MMAP_OFDM_CONFIG))
+        return OpStatus::Success; // firmware replaced meanwhile
+    return Command(MBOX_OPC_OFDM_STOP, 0, 0);
+}
+
+IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t* bins, uint64_t* timestamp)
+{
+    if (!slots || !deviceStatus)
+        return ReadResult::Lost;
+    const uint32_t symLo = static_cast<uint32_t>(symbol);
+    // The VSPA publishes the next symbol it will demodulate once the records before it are on their way: until then
+    // there is nothing to sync. One PCIe read.
+    const int32_t done = static_cast<int32_t>(deviceStatus->next_sym_lo - symLo); // modulo 2^32
+    if (done <= 0)
+        return ReadResult::NotYet;
+    // The slot is reused for symbol + slots: it is gone once the VSPA can have started on that one (it demodulates up
+    // to OFDM_MAX_SYMBOLS_PER_GO symbols past the one it has published)
+    if (static_cast<uint32_t>(done) + OFDM_MAX_SYMBOLS_PER_GO > slots)
+        return ReadResult::Lost;
+
+    const uint32_t slot = symLo & (slots - 1);
+    const DMA_Buffer record = ring.subspan(static_cast<size_t>(slot) * recordBytes, recordBytes);
+    pcie->DMA_SyncForCPU(record);
+    const ofdm_trailer_t* t = reinterpret_cast<const ofdm_trailer_t*>(record.va<uint8_t>() + (bandOffsetWords + nbins) * 4);
+    if (t->magic != OFDM_TRAILER_MAGIC || t->check != ~t->sym_lo)
+        return ReadResult::NotYet; // the record's DMA is still in flight
+    const uint64_t posted = Join(t->sym_lo, t->sym_hi);
+    if (posted < symbol)
+        return ReadResult::NotYet;
+    if (posted > symbol || (t->flags & OFDM_REC_LOST))
+        return ReadResult::Lost;
+    const uint64_t ts = Join(t->ts_lo, t->ts_hi);
+
+    // The trailer is DMA'd last, the band has landed: drop any of its lines the CPU fetched before (prefetch)
+    pcie->DMA_SyncForCPU(record);
+    const uint32_t* band = reinterpret_cast<const uint32_t*>(record.va<uint8_t>() + bandOffsetWords * 4);
+    for (uint32_t j = 0; j < nbins; ++j)
+    {
+        const uint32_t w = band[j]; // Im_sm16 << 16 | Re_sm16
+        bins[j] = complex16_t(FromSM16(w & 0xFFFF), FromSM16(w >> 16));
+    }
+    // Still the same symbol: the VSPA has not started overwriting the slot meanwhile
+    const uint32_t doneAfter = deviceStatus->next_sym_lo - symLo;
+    if (doneAfter + OFDM_MAX_SYMBOLS_PER_GO > slots)
+        return ReadResult::Lost;
+    if (timestamp)
+        *timestamp = ts;
+    return ReadResult::Ready;
+}
+
+OpStatus LA9310_OFDMReceiver::GetStatus(Status& status)
+{
+    const volatile ofdm_status_t* v = static_cast<const volatile ofdm_status_t*>(fw->GetVSPAHIF(VSPA_MMAP_OFDM_STATUS));
+    if (!v)
+        return OpStatus::NotSupported;
+    status.active = v->active != 0;
+    status.nextSymbol = Join(v->next_sym_lo, v->next_sym_hi);
+    status.nextTimestamp = Join(v->next_ts_lo, v->next_ts_hi);
+    status.symbolsDone = v->symbols_done;
+    status.symbolsLost = v->symbols_lost;
+    status.dmaWaits = v->dma_waits;
+    status.ringGaps = v->ring_gaps;
+    status.shiftsApplied = v->shifts_applied;
+    status.lastError = v->last_error;
+    return OpStatus::Success;
+}
+
+} // namespace lime

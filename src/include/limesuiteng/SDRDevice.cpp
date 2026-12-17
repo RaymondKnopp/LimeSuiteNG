@@ -176,6 +176,11 @@ IToneGenerator* SDRDevice::GetToneGenerator(uint8_t moduleIndex, TRXDir trx, uin
     return rfChannel->GetToneGenerator();
 }
 
+IOFDMReceiver* SDRDevice::GetOFDMReceiver([[maybe_unused]] uint8_t moduleIndex)
+{
+    return nullptr;
+}
+
 ICSR* SDRDevice::getICSR()
 {
     return nullptr;

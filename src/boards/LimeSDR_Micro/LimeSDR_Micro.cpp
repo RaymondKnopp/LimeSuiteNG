@@ -20,6 +20,7 @@
 
 #include "boards/LimeSDR_Micro/LimeSDR_Micro.h"
 #include "chips/LA9310/firmware/LA9310_FW_Impl.h"
+#include "chips/LA9310/firmware/LA9310_OFDMReceiver.h"
 #include "chips/LA9310/firmware/m4_commands.h"
 #include "limesuiteng/embedded/lms7002m/lms7002m.h"
 #include "chips/LA9310/M4_loader.h"
@@ -1477,6 +1478,16 @@ double LimeSDR_Micro::GetSampleRate(uint8_t moduleIndex, TRXDir trx, uint8_t cha
 ICSR* LimeSDR_Micro::getICSR()
 {
     return new LA9310_CSR(mStreamingPort);
+}
+
+IOFDMReceiver* LimeSDR_Micro::GetOFDMReceiver(uint8_t moduleIndex)
+{
+    // The VSPA firmware can be replaced at any time (limeFLASH, StreamCreate()): ask the loaded one
+    if (moduleIndex != 0 || !fw || !mStreamingPort || !LA9310_OFDMReceiver::IsSupported(*fw))
+        return nullptr;
+    if (!mOFDMReceiver)
+        mOFDMReceiver = std::make_unique<LA9310_OFDMReceiver>(fw, mStreamingPort);
+    return mOFDMReceiver.get();
 }
 
 IToneGenerator* LimeSDR_Micro::GetToneGenerator(uint8_t moduleIndex, TRXDir trx, uint8_t channel, double* clockRate)

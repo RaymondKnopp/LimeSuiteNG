@@ -47,6 +47,9 @@ typedef enum {
     // uint32_t, read only: the PHY timer value at stream timestamp 0 of the current or last stream. Set by
     // MBOX_OPC_STREAM_START before it replies, the host reads it after the reply. Absent in older firmware.
     VSPA_MMAP_STREAM_ORIGIN,
+    // ofdm_config_t / ofdm_status_t (ofdm_rx_if.h): the OFDM RX path. Present only in limesdr-micro-iqplayer-ofdm.
+    VSPA_MMAP_OFDM_CONFIG,
+    VSPA_MMAP_OFDM_STATUS,
 } e_vspa_feature;
 
 typedef struct {

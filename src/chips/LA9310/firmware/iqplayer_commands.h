@@ -52,6 +52,9 @@ typedef enum {
     MBOX_OPC_EMPTY_6, // was RX_GET_CONFIG
     MBOX_OPC_EMPTY_7, // was TX_GET_CONFIG
     MBOX_OPC_TX_CHAN_SELECT,
+    MBOX_OPC_OFDM_START, // apply the OFDM RX config (VSPA_MMAP_OFDM_CONFIG), anchor included
+    MBOX_OPC_OFDM_SHIFT, // msb[23:0] signed delta in samples, lsb: from symbol (low 32 bits)
+    MBOX_OPC_OFDM_STOP,
 } mbox_opc_e;
 
 // Samples format of the host DMA data stream, MBOX_OPC_SET_SAMPLE_FORMAT argument
