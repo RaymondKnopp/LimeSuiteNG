@@ -27,6 +27,7 @@ enum vspa_loader_status {
     VSPA_LOADER_TIMEOUT = -4, ///< a DMA transfer or the boot didn't complete
     VSPA_LOADER_DMA_ERROR = -5, ///< the DMA engine reported an error
     VSPA_LOADER_SYNC_ERROR = -6, ///< the staging memory sync callback failed
+    VSPA_LOADER_IO_ERROR = -7, ///< writing an overlay image into device memory failed
 };
 
 enum vspa_loader_log_level {
@@ -89,6 +90,10 @@ struct vspa_loader {
     void* user; ///< passed to the callbacks
     /// optional, forces the core into idle when it is still busy, so a crashed firmware can be replaced
     struct vspa_recovery* recovery;
+    /// Writes code overlay images into device memory (TCMU) at their AXI address, from where the firmware DMAs them
+    /// into its program memory when it needs them (LCF overlays, e.g. limesdr-micro-iqplayer-ofdm-trx). 0 on success.
+    /// Optional: an image with overlays fails to load without it.
+    int (*write_device)(void* user, uint32_t axi_address, const uint8_t* data, uint32_t size);
 
     /// Filled in by vspa_loader_prepare()
     uint32_t axi_align; ///< DMA transfer granularity, the AXI bus width in bytes

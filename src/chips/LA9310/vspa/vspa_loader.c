@@ -243,6 +243,7 @@ int vspa_eld_next(struct vspa_eld_parser* parser, struct vspa_eld_section* secti
 // Loading
 // ---------------------------------------------------------------------------------------------------------------------
 
+
 static void log_message(const struct vspa_loader* loader, enum vspa_loader_log_level level, const char* format, ...)
 {
     if (!loader->log)
@@ -558,6 +559,40 @@ static int boot(const struct vspa_loader* loader)
     return VSPA_LOADER_OK;
 }
 
+// Code overlay images are loaded into this part of TCMU (the M4 firmware keeps its host interface at the bottom of
+// TCMU, its log buffer at the top). Their segments are the only ones outside the VSPA's own memories.
+#define OVERLAY_TCM_BEGIN 0x20008000u
+#define OVERLAY_TCM_END 0x2000F000u
+#define PROGRAM_TYPE_LOAD 1
+
+/// Writes the overlay images (loadable segments in device memory) through loader->write_device
+static int write_overlays(struct vspa_loader* loader, struct vspa_eld_parser* parser)
+{
+    for (uint32_t i = 0; i < parser->phnum; ++i)
+    {
+        struct elf_program_header ph;
+        read_program_header(parser, i, &ph);
+        if (ph.type != PROGRAM_TYPE_LOAD || ph.filesz == 0 || ph.vaddr < OVERLAY_TCM_BEGIN - 0x8000u)
+            continue; // the VSPA's memories are at small addresses, TCM at 0x20000000
+        if (ph.vaddr < OVERLAY_TCM_BEGIN || ph.vaddr > OVERLAY_TCM_END || ph.filesz > OVERLAY_TCM_END - ph.vaddr)
+            return invalid(parser, "overlay image outside the TCMU part reserved for overlays");
+        if (!in_bounds(parser->size, ph.offset, ph.filesz))
+            return invalid(parser, "overlay image is out of bounds");
+        if (!loader->write_device)
+        {
+            log_message(loader, VSPA_LOADER_LOG_ERROR, "VSPA firmware has code overlays, no way to load them");
+            return VSPA_LOADER_INVALID_IMAGE;
+        }
+        if (loader->write_device(loader->user, ph.vaddr, parser->image + ph.offset, ph.filesz) != 0)
+        {
+            log_message(loader, VSPA_LOADER_LOG_ERROR, "VSPA firmware overlay write to 0x%08X failed", ph.vaddr);
+            return VSPA_LOADER_IO_ERROR;
+        }
+        log_message(loader, VSPA_LOADER_LOG_DEBUG, "VSPA overlay image: %u bytes at 0x%08X", ph.filesz, ph.vaddr);
+    }
+    return VSPA_LOADER_OK;
+}
+
 int vspa_loader_load(struct vspa_loader* loader, const void* image, size_t size)
 {
     volatile struct vspa_regs* regs = loader->regs;
@@ -612,6 +647,12 @@ int vspa_loader_load(struct vspa_loader* loader, const void* image, size_t size)
     if (drained != VSPA_LOADER_OK)
         return drained;
 
+    status = write_overlays(loader, &parser);
+    if (status == VSPA_LOADER_INVALID_IMAGE && parser.error)
+        log_message(loader, VSPA_LOADER_LOG_ERROR, "VSPA firmware image is invalid: %s", parser.error);
+    if (status != VSPA_LOADER_OK)
+        return status;
+
     return boot(loader);
 }
 
@@ -633,6 +674,8 @@ const char* vspa_loader_strerror(int status)
         return "DMA error";
     case VSPA_LOADER_SYNC_ERROR:
         return "staging memory sync failed";
+    case VSPA_LOADER_IO_ERROR:
+        return "overlay write to device memory failed";
     default:
         return "unknown error";
     }

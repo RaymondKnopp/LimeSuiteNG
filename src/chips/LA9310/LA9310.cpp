@@ -1,5 +1,8 @@
 #include "LA9310.h"
 
+#include <algorithm>
+#include <cstring>
+
 #include "limesuiteng/Logger.h"
 
 #include "comms/PCIe/LA9310_PCIe.h"
@@ -71,6 +74,35 @@ int VSPALoaderSync(void* user, size_t offset, size_t size)
     return context->pcie->DMA_SyncForDevice(context->staging.subspan(offset, size)) == OpStatus::Success ? 0 : -1;
 }
 
+// Code overlay images go to TCMU through BAR2 (its start maps TCMU), word by word: the BAR takes 32-bit accesses
+int VSPALoaderWriteDevice(void* user, uint32_t axi_address, const uint8_t* data, uint32_t size)
+{
+    static constexpr uint32_t tcmu_base = 0x20000000;
+    auto* context = static_cast<VSPALoaderContext*>(user);
+    const mmaped_resource bar2 = context->pcie->GetBar(LA9310_BAR2);
+    if (!bar2.vaddr || axi_address < tcmu_base || (axi_address & 3))
+        return -1;
+    const size_t offset = axi_address - tcmu_base;
+    const size_t words = (static_cast<size_t>(size) + 3) / 4;
+    if (offset + words * 4 > bar2.size)
+        return -1;
+    volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(bar2.vaddr) + offset);
+    for (size_t i = 0; i < words; ++i)
+    {
+        uint32_t word = 0;
+        memcpy(&word, data + i * 4, std::min<size_t>(4, size - i * 4));
+        dst[i] = word;
+    }
+    for (size_t i = 0; i < words; ++i)
+    {
+        uint32_t word = 0;
+        memcpy(&word, data + i * 4, std::min<size_t>(4, size - i * 4));
+        if (dst[i] != word)
+            return -1;
+    }
+    return 0;
+}
+
 void VSPALoaderLog(void*, vspa_loader_log_level level, const char* message)
 {
     if (level == VSPA_LOADER_LOG_ERROR)
@@ -134,6 +166,7 @@ OpStatus LA9310::LoadVSPAFirmware(std::span<const char> firmware)
     loader.regs = reinterpret_cast<volatile vspa_regs*>(static_cast<uint8_t*>(pcie->GetBar(LA9310_BAR0).vaddr) + VSPA_CCSR_offset);
     loader.sync_for_device = context.staging.coherent() ? nullptr : VSPALoaderSync;
     loader.log = VSPALoaderLog;
+    loader.write_device = VSPALoaderWriteDevice;
     loader.user = &context;
 
     // For a core that doesn't stop: its debug block is reached through the M4 firmware's debug proxy
