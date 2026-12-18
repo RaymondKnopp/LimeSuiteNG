@@ -82,6 +82,8 @@ static const uint8_t SPI_LMS7002M = 0;
 
 static const CustomParameter cp_vctcxo_dac = { "VCTCXO DAC (volatile)"s, 0, 0, 65535, false };
 static const CustomParameter cp_board_temperature = { "Board Temperature"s, 1, 0, 65535, true };
+// Handled on the host, not sent to the board: the LA9310 loops its Tx AXIQ samples back to Rx, digitally (no RF)
+static const CustomParameter cp_digital_loopback = { "Digital loopback (Tx to Rx in the LA9310)"s, 100, 0, 1, false };
 
 // Can't use hardware reset of LMS7002M as that would affect CGEN output, which is necessary for device to function.
 // Just do sofware writes of all necessary defaults
@@ -295,7 +297,7 @@ LimeSDR_Micro::LimeSDR_Micro(std::shared_ptr<ISPI> spiRFsoc,
     desc.spiSlaveIds = { { "LMS7002M"s, limesdrmicro::SPI_LMS7002M } };
     desc.i2cBusIds = { { "LA9310"s, 0 } };
 
-    desc.customParameters = { limesdrmicro::cp_vctcxo_dac, limesdrmicro::cp_board_temperature };
+    desc.customParameters = { limesdrmicro::cp_vctcxo_dac, limesdrmicro::cp_board_temperature, limesdrmicro::cp_digital_loopback };
 
     {
         RFSOCDescriptor soc = GetDefaultLMS7002MDescriptor();
@@ -1052,7 +1054,21 @@ void LimeSDR_Micro::SetMessageLogCallback(LogCallbackType callback)
 
 OpStatus LimeSDR_Micro::CustomParameterWrite(const std::vector<CustomParameterIO>& parameters)
 {
-    return LMS64CProtocol::CustomParameterWrite(*mSerialPort, parameters, 0);
+    std::vector<CustomParameterIO> board;
+    for (const CustomParameterIO& p : parameters)
+    {
+        if (p.id != limesdrmicro::cp_digital_loopback.id)
+        {
+            board.push_back(p);
+            continue;
+        }
+        if (!fw)
+            return OpStatus::NotSupported;
+        const OpStatus status = fw->DigitalLoopback(p.value != 0);
+        if (status != OpStatus::Success)
+            return status;
+    }
+    return board.empty() ? OpStatus::Success : LMS64CProtocol::CustomParameterWrite(*mSerialPort, board, 0);
 }
 
 OpStatus LimeSDR_Micro::CustomParameterRead(std::vector<CustomParameterIO>& parameters)

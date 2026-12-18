@@ -319,7 +319,12 @@ OpStatus LA9310_FW_Impl::DigitalLoopback(bool enable)
     desc->data[0] = enable ? 1 : 0;
     desc->status = LA9310_SW_CMD_STATUS_POSTED;
 
-    return WaitForResponse();
+    // The M4 completes this command without writing a result code: data[0] still holds the request, which
+    // WaitForResponse() would take for an error code when enabling
+    const OpStatus status = WaitForResponse();
+    if (status == OpStatus::Error && desc->status == LA9310_SW_CMD_STATUS_DONE)
+        return OpStatus::Success;
+    return status;
 }
 
 OpStatus LA9310_FW_Impl::EnablePPSDO(bool enable)
