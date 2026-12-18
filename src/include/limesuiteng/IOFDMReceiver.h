@@ -17,7 +17,8 @@ namespace lime {
 /// the Rx stream of channel 0 must be streaming while the receiver is used.
 ///
 /// Bins come out of a unitary FFT (|X|^2 summed over all bins equals |x|^2 summed over the window) of the stream's
-/// samples scaled by 2^inputShift, before any phase compensation.
+/// samples, at the scale of the stream's format (I16: 16-bit full scale, I12: 12-bit), before any phase compensation.
+/// The FFT is 16-bit: a 12-bit stream keeps less precision than a 16-bit one.
 class IOFDMReceiver
 {
   public:
@@ -31,10 +32,8 @@ class IOFDMReceiver
         uint32_t ringSymbols{ 64 }; ///< Host ring length in symbols, power of 2: how far behind Read() can be
         uint64_t anchorTimestamp{ 0 }; ///< Rx stream timestamp of the CP start of anchorSymbol
         uint64_t anchorSymbol{ 0 }; ///< Absolute symbol index of the anchor
-        /// 0..4: the device's 16-bit FFT runs on the stream's samples x 2^inputShift. Higher keeps more precision on
-        /// weak signals, lower more headroom: with a 12-bit stream, 4 overflows from about -30 dBFS (rms), 2 from about
-        /// -18 dBFS. 0 for a 16-bit stream.
-        uint32_t inputShift{ 2 };
+        /// Must be 0: the FFT runs on the stream's samples as they are (the stream's format sets their scale)
+        uint32_t inputShift{ 0 };
     };
 
     struct Status {

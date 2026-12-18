@@ -2,15 +2,15 @@
 // OFDM RX path: what the VSPA firmware (limesdr-micro-iqplayer-ofdm) and the host share. Plain C, no VSPA headers: the
 // host (LimeSuiteNG) carries a copy of this file.
 //
-// The decimated Rx samples of pipe 0 are also written into a time-domain ring indexed by stream timestamp (the timebase
-// of the host's time-domain stream, which keeps running). The host anchors a symbol timeline on it; for each symbol
+// The decimated Rx samples of pipe 0 go to the host's time-domain stream from a ring the VSPA also demodulates from, in
+// the stream's format and scale (I16: 16-bit full scale; I12: 12-bit), on the stream's timestamps. The host anchors a symbol timeline on it; for each symbol
 // whose FFT window has arrived, the VSPA runs FFT-1024 (unitary, 16-bit) and DMAs one record to the host ring slot
 // sym % host_ring_slots:
 //
 //   record = [OFDM_BAND_OFFSET words, unused]
 //            [FFT output: OFDM_BAND_WORDS words, SM16 I/Q (sign-magnitude, NOT converted; I in the low halfword), in
 //             bit-reversed order: word i = bin bitrev10(i); before any phase compensation; unitary FFT of the
-//             stream's samples x 2^input_shift. The host picks the band: bin (N - nbins/2 + j) % N for band bin j]
+//             stream's samples. The host picks the band: bin (N - nbins/2 + j) % N for band bin j]
 //            [trailer: ofdm_trailer_t, written last]
 //   whole 128-byte lines; record_bytes and band_offset_words in ofdm_status_t.
 //
@@ -21,6 +21,8 @@
 #include <stdint.h>
 
 #define OFDM_N 1024
+// ofdm_status_t::version: the host checks it before writing the config (older firmware has a shorter config)
+#define OFDM_IF_VERSION 0x4F460002u // "OF", interface 2: merged ring, stream scale, anchor_phase, full FFT records
 #define OFDM_TRAILER_WORDS 8
 #define OFDM_TRAILER_MAGIC 0x4D44464Fu // "OFDM"
 #define OFDM_MAX_SYMBOLS_PER_GO 2 // symbols demodulated per GO event at most
@@ -39,7 +41,8 @@ typedef struct ofdm_config_t {
     uint32_t host_ring_slots; // power of 2
     uint32_t anchor_ts_lo, anchor_ts_hi; // stream timestamp of the CP start of symbol anchor_sym
     uint32_t anchor_sym_lo, anchor_sym_hi; // absolute symbol index
-    uint32_t input_shift; // 0..4: the FFT input is the stream's samples x 2^input_shift (precision against headroom)
+    uint32_t input_shift; // must be 0: the FFT input is the stream's samples (the stream's format sets their scale)
+    uint32_t anchor_phase; // anchor_sym % long_period (the VSPA divides 64-bit numbers in software)
 } ofdm_config_t;
 
 // VSPA-written, host-readable (features map VSPA_MMAP_OFDM_STATUS)
@@ -55,6 +58,7 @@ typedef struct ofdm_status_t {
     uint32_t ring_gaps; // discontinuities in the pushed stream
     uint32_t shifts_applied;
     int32_t last_error; // lime_Result_* of the last refused command
+    uint32_t version; // OFDM_IF_VERSION, set at firmware start
 } ofdm_status_t;
 
 // Written last in every record

@@ -18,8 +18,8 @@ static constexpr uint32_t vspa_cpu_id = 0;
 static constexpr uint32_t vspa_mbox_id = 0;
 static constexpr uint32_t dmem_line_words = 32; ///< the firmware DMAs whole 128 byte DMEM lines
 
-static_assert(sizeof(ofdm_config_t) == 12 * 4, "VSPA layout");
-static_assert(sizeof(ofdm_status_t) == 13 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_config_t) == 13 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_status_t) == 14 * 4, "VSPA layout");
 static_assert(sizeof(ofdm_trailer_t) == OFDM_TRAILER_WORDS * 4, "VSPA layout");
 
 /// @brief The record as the firmware lays it out (ofdm_rx_if.h): the whole FFT output at word OFDM_BAND_OFFSET, the
@@ -98,16 +98,23 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
     const volatile ofdm_status_t* vstatus = static_cast<const volatile ofdm_status_t*>(fw->GetVSPAHIF(VSPA_MMAP_OFDM_STATUS));
     if (!vcfg || !vstatus)
         return ReportError(OpStatus::NotSupported, "OFDM receiver: the loaded VSPA firmware has no OFDM path");
+    // Older OFDM firmware has a shorter config: writing this one would overwrite what follows it in DMEM
+    if (vstatus->version != OFDM_IF_VERSION)
+        return ReportError(OpStatus::NotSupported,
+            "OFDM receiver: the VSPA firmware's OFDM interface is 0x%08X, this LimeSuiteNG needs 0x%08X",
+            vstatus->version,
+            OFDM_IF_VERSION);
     if (config.fftSize != OFDM_N)
         return ReportError(OpStatus::NotSupported, "OFDM receiver: FFT size %u, only %u is supported", config.fftSize, OFDM_N);
     if (config.activeBins == 0 || (config.activeBins & 1) || config.activeBins > OFDM_MAX_BINS ||
         config.ringSymbols < 2 * OFDM_MAX_SYMBOLS_PER_GO || (config.ringSymbols & (config.ringSymbols - 1)) ||
-        config.inputShift > 4)
+        config.inputShift != 0 || config.longCPPeriod == 0)
         return ReportError(OpStatus::InvalidValue,
-            "OFDM receiver: %u active bins, ring of %u symbols, input shift %u",
+            "OFDM receiver: %u active bins, ring of %u symbols, input shift %u (must be 0), long CP period %u",
             config.activeBins,
             config.ringSymbols,
-            config.inputShift);
+            config.inputShift,
+            config.longCPPeriod);
 
     // A restart first stops the firmware, so that it no longer writes the old ring
     OpStatus status = Command(MBOX_OPC_OFDM_STOP, 0, 0);
@@ -144,7 +151,8 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
     vcfg->anchor_ts_hi = static_cast<uint32_t>(config.anchorTimestamp >> 32);
     vcfg->anchor_sym_lo = static_cast<uint32_t>(config.anchorSymbol);
     vcfg->anchor_sym_hi = static_cast<uint32_t>(config.anchorSymbol >> 32);
-    vcfg->input_shift = config.inputShift;
+    vcfg->input_shift = 0;
+    vcfg->anchor_phase = static_cast<uint32_t>(config.anchorSymbol % config.longCPPeriod);
 
     status = Command(MBOX_OPC_OFDM_START, 0, 0);
     if (status != OpStatus::Success)
