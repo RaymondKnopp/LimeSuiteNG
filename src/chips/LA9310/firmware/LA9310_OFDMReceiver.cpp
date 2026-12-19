@@ -8,7 +8,9 @@
 #include "comms/PCIe/LA9310_PCIe.h"
 #include "limesuiteng/Logger.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <thread>
 
@@ -18,8 +20,16 @@ static constexpr uint32_t vspa_cpu_id = 0;
 static constexpr uint32_t vspa_mbox_id = 0;
 static constexpr uint32_t dmem_line_words = 32; ///< the firmware DMAs whole 128 byte DMEM lines
 
-static_assert(sizeof(ofdm_config_t) == 13 * 4, "VSPA layout");
-static_assert(sizeof(ofdm_status_t) == 14 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_config_t) == 14 * 4, "VSPA layout");
+static_assert(sizeof(ofdm_status_t) == 26 * 4, "VSPA layout");
+
+/// Interface 2: one pipe, the config without pipes and the status without what interface 3 appended. The host writes
+/// and reads only those fields of it: what follows them in DMEM is other data.
+static constexpr uint32_t ofdm_if_version_2 = 0x4F460002u;
+/// Interface 3: as 4, without the skipped runs (pipe_skip_from_lo, pipe_skip_to_lo): it posts a record per lost symbol
+static constexpr uint32_t ofdm_if_version_3 = 0x4F460003u;
+static constexpr size_t ofdm_v2_status_words = 14;
+static_assert(offsetof(ofdm_status_t, pipes) == ofdm_v2_status_words * 4, "VSPA layout");
 static_assert(sizeof(ofdm_trailer_t) == OFDM_TRAILER_WORDS * 4, "VSPA layout");
 
 /// @brief The record as the firmware lays it out (ofdm_rx_if.h): the whole FFT output at word OFDM_BAND_OFFSET, the
@@ -99,11 +109,22 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
     if (!vcfg || !vstatus)
         return ReportError(OpStatus::NotSupported, "OFDM receiver: the loaded VSPA firmware has no OFDM path");
     // Older OFDM firmware has a shorter config: writing this one would overwrite what follows it in DMEM
-    if (vstatus->version != OFDM_IF_VERSION)
+    const uint32_t version = vstatus->version;
+    if (version != OFDM_IF_VERSION && version != ofdm_if_version_3 && version != ofdm_if_version_2)
         return ReportError(OpStatus::NotSupported,
-            "OFDM receiver: the VSPA firmware's OFDM interface is 0x%08X, this LimeSuiteNG needs 0x%08X",
-            vstatus->version,
-            OFDM_IF_VERSION);
+            "OFDM receiver: the VSPA firmware's OFDM interface is 0x%08X, this LimeSuiteNG needs 0x%08X, 0x%08X or 0x%08X",
+            version,
+            OFDM_IF_VERSION,
+            ofdm_if_version_3,
+            ofdm_if_version_2);
+    const bool v3 = version != ofdm_if_version_2; // interface 3 or later
+    const uint32_t firmwarePipes = v3 ? vstatus->pipes : 1;
+    const uint32_t nchannels = config.channels ? config.channels : 1;
+    if (nchannels > firmwarePipes || nchannels > OFDM_MAX_PIPES)
+        return ReportError(OpStatus::NotSupported,
+            "OFDM receiver: %u channels, the loaded VSPA firmware demodulates %u",
+            nchannels,
+            firmwarePipes);
     if (config.fftSize != OFDM_N)
         return ReportError(OpStatus::NotSupported, "OFDM receiver: FFT size %u, only %u is supported", config.fftSize, OFDM_N);
     if (config.activeBins == 0 || (config.activeBins & 1) || config.activeBins > OFDM_MAX_BINS ||
@@ -123,7 +144,8 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
 
     uint32_t recordWords = 0, bandOffset = 0;
     RecordLayout(recordWords, bandOffset);
-    const size_t ringBytes = static_cast<size_t>(recordWords) * 4 * config.ringSymbols;
+    // one ring per channel, back to back
+    const size_t ringBytes = static_cast<size_t>(recordWords) * 4 * config.ringSymbols * nchannels;
     if (ring.size() < ringBytes)
     {
         FreeRing();
@@ -153,6 +175,21 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
     vcfg->anchor_sym_hi = static_cast<uint32_t>(config.anchorSymbol >> 32);
     vcfg->input_shift = 0;
     vcfg->anchor_phase = static_cast<uint32_t>(config.anchorSymbol % config.longCPPeriod);
+    if (v3)
+        vcfg->pipes = nchannels;
+    // The configuration and the mailbox are separate PCIe targets: nothing keeps the START message behind the writes
+    // above, and the VSPA sometimes refused a configuration it read half written. Reading it back waits for them.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (vcfg->nbins != config.activeBins || vcfg->cp_short != config.cpShort || vcfg->cp_long != config.cpLong ||
+        vcfg->long_period != config.longCPPeriod || vcfg->window_backoff != config.windowBackoff ||
+        vcfg->host_ring_addr != static_cast<uint32_t>(ring.endpoint_pa()) || vcfg->host_ring_slots != config.ringSymbols ||
+        vcfg->anchor_ts_lo != static_cast<uint32_t>(config.anchorTimestamp) ||
+        vcfg->anchor_ts_hi != static_cast<uint32_t>(config.anchorTimestamp >> 32) ||
+        vcfg->anchor_sym_lo != static_cast<uint32_t>(config.anchorSymbol) ||
+        vcfg->anchor_sym_hi != static_cast<uint32_t>(config.anchorSymbol >> 32) || vcfg->input_shift != 0 ||
+        vcfg->anchor_phase != static_cast<uint32_t>(config.anchorSymbol % config.longCPPeriod) ||
+        (v3 && vcfg->pipes != nchannels))
+        return ReportError(OpStatus::Error, "OFDM receiver: the configuration written to the VSPA does not read back");
 
     status = Command(MBOX_OPC_OFDM_START, 0, 0);
     if (status != OpStatus::Success)
@@ -168,6 +205,9 @@ OpStatus LA9310_OFDMReceiver::Start(const Config& config)
             bandOffset);
     }
     slots = config.ringSymbols;
+    channels = nchannels;
+    perPipeStatus = v3 && firmwarePipes > 1;
+    skipStatus = perPipeStatus && version == OFDM_IF_VERSION;
     anchorSymbol = config.anchorSymbol;
     recordBytes = recordWords * 4;
     bandOffsetWords = bandOffset;
@@ -196,9 +236,15 @@ OpStatus LA9310_OFDMReceiver::Stop()
     return Command(MBOX_OPC_OFDM_STOP, 0, 0);
 }
 
-IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t* bins, uint64_t* timestamp)
+/// @brief The next symbol the VSPA demodulates on the pipe: the records before it are posted (or on their way)
+static inline uint32_t PipeProgress(const volatile ofdm_status_t* status, bool perPipe, uint8_t pipe)
 {
-    if (!slots || !deviceStatus)
+    return perPipe ? status->pipe_next_sym_lo[pipe] : status->next_sym_lo;
+}
+
+IOFDMReceiver::ReadResult LA9310_OFDMReceiver::ReadChannel(uint64_t symbol, uint8_t channel, complex16_t* bins, uint64_t* timestamp)
+{
+    if (!slots || !deviceStatus || channel >= channels)
         return ReadResult::Lost;
     // Not on this timeline (a restart cleared the ring): waiting for it would last until the ring wrapped
     if (symbol < anchorSymbol)
@@ -206,15 +252,24 @@ IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t
     const uint32_t symLo = static_cast<uint32_t>(symbol);
     // The VSPA publishes the next symbol it will demodulate once the records before it are on their way: until then
     // there is nothing to sync. One PCIe read.
-    const int32_t done = static_cast<int32_t>(deviceStatus->next_sym_lo - symLo); // modulo 2^32
+    const int32_t done = static_cast<int32_t>(PipeProgress(deviceStatus, perPipeStatus, channel) - symLo); // modulo 2^32
     if (done <= 0)
         return ReadResult::NotYet;
+    // Firmwares with several pipes skip runs of lost symbols without records: the pipe's last run is published before
+    // the pipe's progress moves past it. (An older run, overwritten since, ends as a slot overrun below.)
+    if (skipStatus)
+    {
+        const uint32_t skipFrom = deviceStatus->pipe_skip_from_lo[channel];
+        const uint32_t skipTo = deviceStatus->pipe_skip_to_lo[channel];
+        if (static_cast<int32_t>(symLo - skipFrom) >= 0 && static_cast<int32_t>(symLo - skipTo) < 0)
+            return ReadResult::Lost;
+    }
     // The slot is reused for symbol + slots: it is gone once the VSPA can have started on that one (it demodulates up
     // to OFDM_MAX_SYMBOLS_PER_GO symbols past the one it has published)
     if (static_cast<uint32_t>(done) + OFDM_MAX_SYMBOLS_PER_GO > slots)
         return ReadResult::Lost;
 
-    const uint32_t slot = symLo & (slots - 1);
+    const uint32_t slot = channel * slots + (symLo & (slots - 1));
     const DMA_Buffer record = ring.subspan(static_cast<size_t>(slot) * recordBytes, recordBytes);
     pcie->DMA_SyncForCPU(record);
     const ofdm_trailer_t* t = reinterpret_cast<const ofdm_trailer_t*>(record.va<uint8_t>() + (bandOffsetWords + OFDM_BAND_WORDS) * 4);
@@ -237,7 +292,7 @@ IOFDMReceiver::ReadResult LA9310_OFDMReceiver::Read(uint64_t symbol, complex16_t
         bins[j] = complex16_t(FromSM16(w & 0xFFFF), FromSM16(w >> 16));
     }
     // Still the same symbol: the VSPA has not started overwriting the slot meanwhile
-    const uint32_t doneAfter = deviceStatus->next_sym_lo - symLo;
+    const uint32_t doneAfter = PipeProgress(deviceStatus, perPipeStatus, channel) - symLo;
     if (doneAfter + OFDM_MAX_SYMBOLS_PER_GO > slots)
         return ReadResult::Lost;
     if (timestamp)
@@ -259,6 +314,10 @@ OpStatus LA9310_OFDMReceiver::GetStatus(Status& status)
     status.ringGaps = v->ring_gaps;
     status.shiftsApplied = v->shifts_applied;
     status.lastError = v->last_error;
+    // interface 2 firmware has other data after its status
+    const bool v3 = v->version == OFDM_IF_VERSION || v->version == ofdm_if_version_3;
+    status.maxChannels = v3 ? v->pipes : 1;
+    status.fftDeferrals = v3 ? v->fft_deferrals : 0;
     return OpStatus::Success;
 }
 

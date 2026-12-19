@@ -8,13 +8,15 @@
 
 namespace lime {
 
-/// @brief OFDM demodulation in the device (CP removal + FFT) of Rx channel 0, alongside its time-domain stream.
+/// @brief OFDM demodulation in the device (CP removal + FFT) of the Rx stream's first channels (Config::channels),
+/// alongside their time-domain stream.
 ///
 /// The host anchors a symbol timeline on the Rx stream's timestamps: symbol anchorSymbol has its cyclic prefix start at
 /// anchorTimestamp, the following ones follow back to back with the CP pattern of the configuration. For every symbol
 /// whose FFT window (fftSize samples from windowBackoff before the end of its CP) has been received, the device posts
-/// the active bins into a ring of host memory, from where Read() takes them. The time-domain stream keeps running:
-/// the Rx stream of channel 0 must be streaming while the receiver is used.
+/// the active bins of every demodulated channel into a ring of host memory, from where ReadChannel() takes them. The
+/// channels share the timeline (they share the stream's timestamps). The time-domain stream keeps running: the Rx
+/// stream of the demodulated channels must be streaming while the receiver is used.
 ///
 /// Bins come out of a unitary FFT (|X|^2 summed over all bins equals |x|^2 summed over the window) of the stream's
 /// samples, at the scale of the stream's format (I16: 16-bit full scale, I12: 12-bit), before any phase compensation.
@@ -34,18 +36,23 @@ class IOFDMReceiver
         uint64_t anchorSymbol{ 0 }; ///< Absolute symbol index of the anchor
         /// Must be 0: the FFT runs on the stream's samples as they are (the stream's format sets their scale)
         uint32_t inputShift{ 0 };
+        /// Rx channels demodulated: the Rx stream's channels 0 .. channels - 1, at most Status::maxChannels
+        /// (LimeSDR-Micro: 2 with the two-pipe OFDM firmware, 1 otherwise)
+        uint32_t channels{ 1 };
     };
 
     struct Status {
         bool active{ false };
         uint64_t nextSymbol{ 0 }; ///< Next symbol the device demodulates
         uint64_t nextTimestamp{ 0 }; ///< Stream timestamp of its CP start
-        uint32_t symbolsDone{ 0 };
-        uint32_t symbolsLost{ 0 }; ///< Windows that were not (or no longer) in the device's sample ring
+        uint32_t symbolsDone{ 0 }; ///< All channels
+        uint32_t symbolsLost{ 0 }; ///< Windows that were not (or no longer) in the device's sample ring, all channels
         uint32_t dmaWaits{ 0 };
         uint32_t ringGaps{ 0 }; ///< Discontinuities of the time-domain stream seen by the device
         uint32_t shiftsApplied{ 0 };
         int32_t lastError{ 0 }; ///< OpStatus of the last command the device refused
+        uint32_t maxChannels{ 1 }; ///< Channels the device can demodulate (Config::channels at most)
+        uint32_t fftDeferrals{ 0 }; ///< FFTs the device ran later than it could have, to spread its load over the channels
     };
 
     enum class ReadResult {
@@ -67,11 +74,18 @@ class IOFDMReceiver
     /// @brief Stops demodulation.
     virtual OpStatus Stop() = 0;
 
-    /// @brief Takes a demodulated symbol out of the host ring.
+    /// @brief Takes a demodulated symbol of a channel out of the host ring.
     /// @param symbol Absolute symbol index
+    /// @param channel Demodulated channel, below Config::channels (Lost otherwise)
     /// @param bins activeBins values, fftshifted: bins[j] is FFT bin (fftSize - activeBins / 2 + j) % fftSize
     /// @param timestamp If not null, receives the stream timestamp of the symbol's CP start
-    virtual ReadResult Read(uint64_t symbol, complex16_t* bins, uint64_t* timestamp = nullptr) = 0;
+    virtual ReadResult ReadChannel(uint64_t symbol, uint8_t channel, complex16_t* bins, uint64_t* timestamp = nullptr) = 0;
+
+    /// @brief ReadChannel() of channel 0.
+    ReadResult Read(uint64_t symbol, complex16_t* bins, uint64_t* timestamp = nullptr)
+    {
+        return ReadChannel(symbol, 0, bins, timestamp);
+    }
 
     /// @brief Reads the device side counters.
     virtual OpStatus GetStatus(Status& status) = 0;
